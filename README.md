@@ -1,3 +1,5 @@
+
+
 # Locode
 
 [![npm](https://img.shields.io/npm/v/@chocks-dev/locode)](https://www.npmjs.com/package/@chocks-dev/locode)
@@ -13,6 +15,8 @@ Local-first AI coding CLI. Routes simple tasks to a local LLM (Ollama), complex 
 ⭐ If you find the idea interesting, please consider starring the repo. It helps a lot! 
 
 ## Quick Start
+
+Requires Node.js >= 18.
 
 ```bash
 npm install -g @chocks-dev/locode
