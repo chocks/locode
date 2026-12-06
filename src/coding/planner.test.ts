@@ -83,6 +83,18 @@ Let me know if this looks good.`
       expect(result.steps).toHaveLength(1)
     })
 
+    it('requests a plan without tools', async () => {
+      mockLocalAgent.run.mockResolvedValue({
+        content: JSON.stringify({ description: 'Add logging', steps: [], estimatedFiles: [] }),
+        summary: '',
+        inputTokens: 100,
+        outputTokens: 50,
+      })
+
+      await planner.generatePlan('Add logging', baseContext, 'local')
+      expect(mockLocalAgent.run).toHaveBeenCalledWith(expect.any(String), undefined, undefined, { tools: false })
+    })
+
     it('uses claude agent when agent param is claude', async () => {
       mockClaudeAgent.run.mockResolvedValue({
         content: JSON.stringify({
@@ -135,6 +147,7 @@ Let me know if this looks good.`
 
       const result = await planner.refinePlan(originalPlan, ['Search string not found'], 'local')
       expect(result.description).toBe('Add feature (refined)')
+      expect(mockLocalAgent.run).toHaveBeenCalledWith(expect.any(String), undefined, undefined, { tools: false })
       // Verify the errors were included in the prompt
       const callArgs = mockLocalAgent.run.mock.calls[0][0]
       expect(callArgs).toContain('Search string not found')

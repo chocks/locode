@@ -1,4 +1,5 @@
 import { TrackerStats } from '../tracker/tracker'
+import type { AgentRunEvent } from '../agents/local'
 
 export function printStats(stats: TrackerStats): void {
   console.log('\n--- Session Stats ---')
@@ -9,12 +10,17 @@ export function printStats(stats: TrackerStats): void {
   console.log('---------------------\n')
 }
 
-export function printResult(content: string, agent: string, method: string, reason?: string, modelName?: string): void {
+export function formatClaudeEvent(event: AgentRunEvent): string {
+  if (event.type === 'text') return event.text
+  return `\n\x1b[90m  → ${event.name}\x1b[0m\n`
+}
+
+export function printResult(content: string, agent: string, method: string, reason?: string, modelName?: string, omitContent = false): void {
   const name = modelName ? `${agent}:${modelName}` : agent
   const label = agent === 'local' ? `\x1b[36m⚡ ${name}\x1b[0m` : `\x1b[35m🧠 ${name}\x1b[0m`
   const reasonText = reason ? ` \x1b[2m— ${reason}\x1b[0m` : ''
   console.log(`\n${label}${reasonText}`)
-  console.log(content)
+  if (!omitContent) console.log(content)
 }
 
 export type PromptMode = 'hybrid' | 'local' | 'claude'

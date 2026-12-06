@@ -10,6 +10,53 @@ const baseConfig = {
 }
 
 describe('ConfigSchema', () => {
+  it('applies current-model Claude defaults when omitted', () => {
+    const result = ConfigSchema.parse(baseConfig)
+    expect(result.claude.max_tokens).toBe(16384)
+    expect(result.claude.thinking).toBe('off')
+    expect(result.claude.thinking_budget).toBe(4096)
+    expect(result.claude.prompt_cache).toBe(true)
+  })
+
+  it('rejects a thinking budget below 1024', () => {
+    expect(() => ConfigSchema.parse({
+      ...baseConfig,
+      claude: { model: 'claude-sonnet-4-6', thinking_budget: 512 },
+    })).toThrow()
+  })
+
+  it('rejects enabled thinking when the budget is not below max_tokens', () => {
+    expect(() => ConfigSchema.parse({
+      ...baseConfig,
+      claude: { model: 'claude-sonnet-4-6', thinking: 'enabled', max_tokens: 4096, thinking_budget: 4096 },
+    })).toThrow()
+  })
+
+  it('accepts enabled thinking when the budget is below max_tokens', () => {
+    const result = ConfigSchema.parse({
+      ...baseConfig,
+      claude: { model: 'claude-sonnet-4-6', thinking: 'enabled', max_tokens: 8192, thinking_budget: 2048 },
+    })
+    expect(result.claude.thinking).toBe('enabled')
+    expect(result.claude.thinking_budget).toBe(2048)
+  })
+
+  it('accepts a local thinking effort level', () => {
+    const result = ConfigSchema.parse({
+      ...baseConfig,
+      local_llm: { ...baseConfig.local_llm, thinking: 'high' },
+    })
+    expect(result.local_llm.thinking).toBe('high')
+  })
+
+  it('still accepts a boolean local thinking flag', () => {
+    const result = ConfigSchema.parse({
+      ...baseConfig,
+      local_llm: { ...baseConfig.local_llm, thinking: false },
+    })
+    expect(result.local_llm.thinking).toBe(false)
+  })
+
   it('applies default token_threshold of 0.99 when omitted', () => {
     const result = ConfigSchema.parse(baseConfig)
     expect(result.claude.token_threshold).toBe(0.99)
@@ -141,6 +188,7 @@ describe('ConfigSchema', () => {
     expect(result.performance.cache_max_entries).toBe(200)
     expect(result.performance.cache_max_bytes).toBe(5 * 1024 * 1024)
     expect(result.performance.max_prompt_chars).toBe(24000)
+    expect(result.performance.max_prompt_chars_claude).toBe(100000)
     expect(result.performance.lazy_semantic_search).toBe(true)
   })
 

@@ -135,6 +135,7 @@ describe('CodingAgent', () => {
     }])
 
     const result = await agent.run('Change x to 2 in src/a.ts')
+    expect(mockLocalAgent.run.mock.calls[1][3]).toEqual({ tools: false })
     expect(result.success).toBe(true)
     expect(result.edits).toHaveLength(1)
     expect(result.agent).toBe('local')
@@ -383,7 +384,7 @@ describe('CodingAgent', () => {
       estimatedFiles: [],
     })
 
-    const result = await agent.run('Update src/a.ts and src/b.ts')
+    const result = await agent.run('Update src/a.ts and src/b.ts', { preferredAgent: 'local' })
     const gatheredContext = mockPlanner.generatePlan.mock.calls[0][1]
     const totalChars = gatheredContext.files.reduce((sum: number, file: { content: string }) => sum + file.content.length, 0)
 
@@ -397,5 +398,33 @@ describe('CodingAgent', () => {
       expect.objectContaining({ path: 'src/a.ts', content: 'abcdefghij' }),
       expect.objectContaining({ path: 'src/b.ts', content: 'kl' }),
     ])
+  })
+
+  it('uses the larger Claude prompt budget when Claude can take the run', async () => {
+    const agent = createAgent(defaultConfig, {
+      ...defaultPerformance,
+      max_prompt_chars: 12,
+      max_prompt_chars_claude: 30,
+      cache_context: false,
+    })
+
+    mockToolExecutor.executeParallel.mockResolvedValue([
+      { success: true, output: 'abcdefghij' },
+      { success: true, output: 'klmnopqrst' },
+    ])
+    mockLocalAgent.run.mockResolvedValueOnce({
+      content: 'No extra context needed',
+      summary: '',
+      inputTokens: 20,
+      outputTokens: 10,
+    })
+    mockPlanner.generatePlan.mockResolvedValue({
+      description: 'No-op',
+      steps: [],
+      estimatedFiles: [],
+    })
+
+    const result = await agent.run('Update src/a.ts and src/b.ts')
+    expect(result.promptBudget?.maxChars).toBe(30)
   })
 })

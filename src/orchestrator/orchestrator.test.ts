@@ -71,10 +71,34 @@ describe('Orchestrator', () => {
     const mockClaude = { run: vi.fn().mockResolvedValue({ content: 'claude result', summary: 'summary', inputTokens: 500, outputTokens: 100, rateLimitInfo: null }), generateHandoffSummary: vi.fn() }
     const orch = new Orchestrator(mockConfig, mockLocal as unknown as import('../agents/local').LocalAgent, mockClaude as unknown as import('../agents/claude').ClaudeAgent, { claudeOnly: true })
 
-    const result = await orch.process('find all .ts files')  // would normally go local
+    const events: Array<{ type: string }> = []
+    const result = await orch.process('find all .ts files', undefined, {
+      onEvent: event => events.push(event),
+    })
     expect(result.agent).toBe('claude')
+    expect(mockClaude.run.mock.calls[0][3]).toEqual({ onEvent: expect.any(Function) })
     expect(mockLocal.run).not.toHaveBeenCalled()
     expect(mockClaude.run).toHaveBeenCalled()
+  })
+
+  it('prices Claude cache reads and writes from the usage split', async () => {
+    process.env.ANTHROPIC_API_KEY = 'test-key'
+    const mockLocal = { run: vi.fn() }
+    const mockClaude = {
+      run: vi.fn().mockResolvedValue({
+        content: 'ok',
+        summary: 'ok',
+        inputTokens: 3_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 1_000_000,
+        cacheCreationTokens: 1_000_000,
+        rateLimitInfo: null,
+      }),
+    }
+    const orch = new Orchestrator(mockConfig, mockLocal as unknown as import('../agents/local').LocalAgent, mockClaude as unknown as import('../agents/claude').ClaudeAgent, { claudeOnly: true })
+
+    await orch.process('explain the cache')
+    expect(orch.getStats().claude.estimatedCostUsd).toBeCloseTo(7.05, 5)
   })
 
   it('falls back to local when Claude throws', async () => {
@@ -223,15 +247,31 @@ describe('Orchestrator', () => {
     process.env.ANTHROPIC_API_KEY = 'test-key'
     const mockLocal = { run: vi.fn() }
     const mockClaude = {
-      run: vi.fn().mockResolvedValue({ content: 'claude retry result', summary: 'summary', inputTokens: 500, outputTokens: 100, rateLimitInfo: null }),
+      run: vi.fn().mockImplementation(async (_prompt: string, _context: string, _repo: string, options?: { onEvent?: (event: { type: string; text?: string; name?: string }) => void }) => {
+        options?.onEvent?.({ type: 'text', text: 'partial' })
+        options?.onEvent?.({ type: 'tool_use', name: 'read_file' })
+        return { content: 'claude retry result', summary: 'summary', inputTokens: 500, outputTokens: 100, rateLimitInfo: null }
+      }),
       generateHandoffSummary: vi.fn(),
     }
     const orch = new Orchestrator(mockConfig, mockLocal as unknown as import('../agents/local').LocalAgent, mockClaude as unknown as import('../agents/claude').ClaudeAgent)
 
-    const result = await orch.retryWithClaude('complex task', 'previous context')
+    const events: Array<{ type: string; text?: string; name?: string }> = []
+    const result = await orch.retryWithClaude('complex task', 'previous context', {
+      onEvent: event => events.push(event),
+    })
     expect(result.agent).toBe('claude')
+    expect(events).toEqual([
+      { type: 'text', text: 'partial' },
+      { type: 'tool_use', name: 'read_file' },
+    ])
     expect(result.content).toBe('claude retry result')
-    expect(mockClaude.run).toHaveBeenCalledWith('complex task', 'previous context', '--- CLAUDE.md ---\n# Test Project')
+    expect(mockClaude.run).toHaveBeenCalledWith(
+      'complex task',
+      'previous context',
+      '--- CLAUDE.md ---\n# Test Project',
+      { onEvent: expect.any(Function) },
+    )
     expect(mockLocal.run).not.toHaveBeenCalled()
   })
 
@@ -328,6 +368,25 @@ describe('Orchestrator', () => {
     expect(result.content).toBe('found files')
     expect(mockLocal.run).toHaveBeenCalled()
     expect(mockClaude.run).not.toHaveBeenCalled()
+  })
+
+  it('forwards stream events when execute() runs Claude', async () => {
+    process.env.ANTHROPIC_API_KEY = 'test-key'
+    const mockLocal = { run: vi.fn() }
+    const mockClaude = {
+      run: vi.fn().mockImplementation(async (_prompt: string, _context: string | undefined, _repo: string, options?: { onEvent?: (event: { type: string; name?: string }) => void }) => {
+        options?.onEvent?.({ type: 'tool_use', name: 'read_file' })
+        return { content: 'done', summary: 'summary', inputTokens: 10, outputTokens: 5, rateLimitInfo: null }
+      }),
+    }
+    const orch = new Orchestrator(mockConfig, mockLocal as unknown as import('../agents/local').LocalAgent, mockClaude as unknown as import('../agents/claude').ClaudeAgent)
+    const events: Array<{ type: string; name?: string }> = []
+
+    await orch.execute('explain the auth module', 'claude', undefined, {
+      onEvent: event => events.push(event),
+    })
+
+    expect(events).toEqual([{ type: 'tool_use', name: 'read_file' }])
   })
 
   it('passes repo context to local agent on run', async () => {

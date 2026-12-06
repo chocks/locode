@@ -41,6 +41,7 @@ export const PerformanceConfigSchema = z.object({
   cache_max_entries: z.number().int().min(1).default(200),
   cache_max_bytes: z.number().int().min(1024).default(5 * 1024 * 1024),
   max_prompt_chars: z.number().int().positive().default(24000),
+  max_prompt_chars_claude: z.number().int().positive().default(100000),
   lazy_semantic_search: z.boolean().default(true),
 })
 
@@ -76,11 +77,23 @@ export const ConfigSchema = z.object({
     model: z.string(),
     base_url: z.string().url(),
     options: z.record(z.string(), z.number()).optional(),
-    thinking: z.boolean().optional(),
+    thinking: z.union([z.boolean(), z.enum(['high', 'medium', 'low'])]).optional(),
   }),
   claude: z.object({
     model: z.string(),
     token_threshold: z.number().min(0).max(1).default(0.99),
+    max_tokens: z.number().int().positive().default(16384),
+    thinking: z.enum(['off', 'adaptive', 'enabled']).default('off'),
+    thinking_budget: z.number().int().min(1024).default(4096),
+    prompt_cache: z.boolean().default(true),
+  }).superRefine((value, ctx) => {
+    if (value.thinking === 'enabled' && value.thinking_budget >= value.max_tokens) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'thinking_budget must be less than max_tokens',
+        path: ['thinking_budget'],
+      })
+    }
   }),
   routing: z.object({
     rules: z.array(RoutingRuleSchema),
@@ -116,6 +129,7 @@ export const ConfigSchema = z.object({
     cache_max_entries: 200,
     cache_max_bytes: 5 * 1024 * 1024,
     max_prompt_chars: 24000,
+    max_prompt_chars_claude: 100000,
     lazy_semantic_search: true,
   }),
   index: IndexConfigSchema.default(DEFAULT_INDEX_CONFIG),

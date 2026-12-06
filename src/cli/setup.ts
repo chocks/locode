@@ -17,6 +17,10 @@ local_llm:
 claude:
   model: claude-sonnet-4-6
   token_threshold: 0.99
+  max_tokens: 16384
+  thinking: off
+  thinking_budget: 4096
+  prompt_cache: true
 
 routing:
   rules:

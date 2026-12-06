@@ -2,7 +2,7 @@ import { Ollama } from 'ollama'
 import type { ToolExecutor } from '../tools/executor'
 
 interface LocalConfig {
-  local_llm: { provider: 'ollama'; model: string; base_url: string; options?: Record<string, number>; thinking?: boolean }
+  local_llm: { provider: 'ollama'; model: string; base_url: string; options?: Record<string, number>; thinking?: boolean | 'high' | 'medium' | 'low' }
   context?: { handoff: 'summary'; max_summary_tokens: number }
 }
 
@@ -17,7 +17,18 @@ export interface AgentResult {
   summary: string
   inputTokens: number
   outputTokens: number
+  cacheReadTokens?: number
+  cacheCreationTokens?: number
   toolCalls?: ToolCallRecord[]
+}
+
+export type AgentRunEvent =
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; name: string }
+
+export interface AgentRunOptions {
+  tools?: boolean
+  onEvent?: (event: AgentRunEvent) => void
 }
 
 // Static parts of the system prompt — tool list is injected dynamically
@@ -92,13 +103,14 @@ export class LocalAgent {
     this.ollama = new Ollama({ host: config.local_llm.base_url })
   }
 
-  async run(prompt: string, context?: string, repoContext?: string): Promise<AgentResult> {
+  async run(prompt: string, context?: string, repoContext?: string, options?: AgentRunOptions): Promise<AgentResult> {
+    const useTools = options?.tools !== false
     const toolList = this.toolExecutor.registry.describeForPrompt()
     const basePrompt = buildPromptHeader() + toolList + LOCAL_PROMPT_FOOTER
     const systemPrompt = repoContext
       ? `Project context:\n${repoContext}\n\n${basePrompt}`
       : basePrompt
-    const messages: Array<{ role: string; content: string }> = []
+    const messages: Array<{ role: string; content: string; tool_name?: string; tool_calls?: unknown }> = []
 
     if (context) {
       messages.push({ role: 'user', content: `Context from previous work:\n${context}` })
@@ -121,7 +133,7 @@ export class LocalAgent {
         response = await this.ollama.chat({
           model: this.config.local_llm.model,
           messages: [{ role: 'system', content: systemPrompt }, ...messages] as Parameters<InstanceType<typeof Ollama>['chat']>[0]['messages'],
-          tools: allTools as unknown as Parameters<InstanceType<typeof Ollama>['chat']>[0]['tools'],
+          ...(useTools ? { tools: allTools as unknown as Parameters<InstanceType<typeof Ollama>['chat']>[0]['tools'] } : {}),
           think: this.config.local_llm.thinking ?? false,
           ...(this.config.local_llm.options && { options: this.config.local_llm.options }),
         })
@@ -141,7 +153,19 @@ export class LocalAgent {
       if (this.verbose) {
         const contentPreview = response.message.content?.slice(0, 300) || '(empty)'
         const rawCalls = (response.message as { tool_calls?: unknown[] }).tool_calls
+        const thinking = (response.message as { thinking?: string }).thinking
         process.stderr.write(`[model] round=${round} content=${JSON.stringify(contentPreview)} tool_calls=${JSON.stringify(rawCalls ?? [])}\n`)
+        if (thinking) process.stderr.write(`[thinking] ${thinking}\n`)
+      }
+
+      if (!useTools) {
+        const content = stripThinkTags(response.message.content)
+        return {
+          content,
+          summary: this.extractSummary(content),
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+        }
       }
 
       const rawToolCalls = (response.message as { content: string; tool_calls?: Array<{ function: { name: string; arguments: Record<string, string> } }> }).tool_calls
@@ -187,7 +211,7 @@ export class LocalAgent {
           const preview = result.length > 200 ? result.slice(0, 200) + '...' : result
           process.stderr.write(`[result] ${preview}\n`)
         }
-        messages.push({ role: 'tool', content: result })
+        messages.push({ role: 'tool', content: result, tool_name: name })
 
         // Track repeated failures of the same call
         const callKey = `${name}:${JSON.stringify(args)}`

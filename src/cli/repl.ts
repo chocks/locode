@@ -2,13 +2,38 @@ import * as readline from 'readline'
 import { Orchestrator } from '../orchestrator/orchestrator'
 import type { OrchestratorResult } from '../orchestrator/orchestrator'
 import { createSpinner } from './spinner'
-import { formatPrompt, formatContinuation, formatSeparator, type PromptMode } from './display'
+import { formatPrompt, formatContinuation, formatSeparator, formatClaudeEvent, type PromptMode } from './display'
 import { printResult, printStats } from './display'
+import type { AgentRunEvent } from '../agents/local'
 import type { Config } from '../config/schema'
 import { StreamRenderer } from '../coding/stream'
 
 // ~50k chars ≈ 12.5k tokens — large enough for full files, small enough to avoid OOM
 const MAX_INPUT_CHARS = 50_000
+
+async function runTurn(
+  message: string,
+  run: (onEvent: (event: AgentRunEvent) => void) => Promise<OrchestratorResult>,
+): Promise<{ result: OrchestratorResult; streamedText: boolean }> {
+  const spinner = createSpinner(message)
+  spinner.start()
+  let streamedText = false
+  let started = false
+  try {
+    const result = await run(event => {
+      if (!started) {
+        spinner.stop()
+        started = true
+        process.stdout.write('\n')
+      }
+      if (event.type === 'text') streamedText = true
+      process.stdout.write(formatClaudeEvent(event))
+    })
+    return { result, streamedText }
+  } finally {
+    spinner.stop()
+  }
+}
 
 export function hasUnclosedCodeBlock(text: string): boolean {
   const matches = text.match(/```/g)
@@ -123,6 +148,7 @@ export async function startRepl(config: Config, options?: { claudeOnly?: boolean
 
     try {
       let result: OrchestratorResult
+      let streamedText = false
 
       orch.setApprovalHandler(async (call) => {
         processing = false
@@ -153,13 +179,9 @@ export async function startRepl(config: Config, options?: { claudeOnly?: boolean
           codingAgent.setConfirmPlan(null)
         }
       } else if (orch.isLocalOnly() || orch.isClaudeOnly() || orch.isLocalFallback()) {
-        const spinner = createSpinner('Thinking...')
-        spinner.start()
-        try {
-          result = await orch.process(input, lastSummary)
-        } finally {
-          spinner.stop()
-        }
+        const turn = await runTurn('Thinking...', onEvent => orch.process(input, lastSummary, { onEvent }))
+        result = turn.result
+        streamedText = turn.streamedText
       } else {
         const routeSpinner = createSpinner('Routing...')
         routeSpinner.start()
@@ -171,13 +193,9 @@ export async function startRepl(config: Config, options?: { claudeOnly?: boolean
         }
 
         if (decision.method === 'rule') {
-          const spinner = createSpinner('Thinking...')
-          spinner.start()
-          try {
-            result = await orch.execute(input, decision.agent, lastSummary)
-          } finally {
-            spinner.stop()
-          }
+          const turn = await runTurn('Thinking...', onEvent => orch.execute(input, decision.agent, lastSummary, { onEvent }))
+          result = turn.result
+          streamedText = turn.streamedText
         } else {
           const otherAgent = decision.agent === 'claude' ? 'local' : 'claude'
           console.log(`\n${decision.agent} — ${decision.reason}`)
@@ -193,13 +211,9 @@ export async function startRepl(config: Config, options?: { claudeOnly?: boolean
           }
 
           const chosenAgent = action === 'switch' ? otherAgent : decision.agent
-          const spinner = createSpinner('Thinking...')
-          spinner.start()
-          try {
-            result = await orch.execute(input, chosenAgent, lastSummary)
-          } finally {
-            spinner.stop()
-          }
+          const turn = await runTurn('Thinking...', onEvent => orch.execute(input, chosenAgent, lastSummary, { onEvent }))
+          result = turn.result
+          streamedText = turn.streamedText
         }
       }
 
@@ -209,13 +223,9 @@ export async function startRepl(config: Config, options?: { claudeOnly?: boolean
         const answer = await askQuestion(rl, '\n[locode] Task may be too complex for local LLM. Route to Claude instead? [y/N] ')
         processing = true
         if (answer.trim().toLowerCase() === 'y') {
-          const spinner = createSpinner('Thinking...')
-          spinner.start()
-          try {
-            result = await orch.retryWithClaude(input, lastSummary)
-          } finally {
-            spinner.stop()
-          }
+          const turn = await runTurn('Thinking...', onEvent => orch.retryWithClaude(input, lastSummary, { onEvent }))
+          result = turn.result
+          streamedText = turn.streamedText
         }
       }
 
@@ -225,18 +235,14 @@ export async function startRepl(config: Config, options?: { claudeOnly?: boolean
         const answer = await askQuestion(rl, '\n[locode] This looks like a simple task. Route to local LLM to save tokens? [y/N] ')
         processing = true
         if (answer.trim().toLowerCase() === 'y') {
-          const spinner = createSpinner('Thinking...')
-          spinner.start()
-          try {
-            result = await orch.retryWithLocal(input, lastSummary)
-          } finally {
-            spinner.stop()
-          }
+          const turn = await runTurn('Thinking...', async () => orch.retryWithLocal(input, lastSummary))
+          result = turn.result
+          streamedText = false
         }
       }
 
       const resultModel = result.agent === 'local' ? config.local_llm.model : config.claude.model
-      printResult(result.content, result.agent, result.routeMethod, result.reason, resultModel)
+      printResult(result.content, result.agent, result.routeMethod, result.reason, resultModel, streamedText && result.agent === 'claude')
       lastSummary = result.summary
     } catch (err) {
       console.error(`Error: ${(err as Error).message}`)

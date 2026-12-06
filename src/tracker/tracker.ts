@@ -2,7 +2,11 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 
-// Cost per million tokens (USD) as of 2026
+// Cost per million tokens (USD) as of 2026.
+// Prompt-cache multipliers are Anthropic's standard rates: writes cost 1.25× input, reads cost 0.1× input.
+const CACHE_WRITE_MULTIPLIER = 1.25
+const CACHE_READ_MULTIPLIER = 0.1
+
 const MODEL_COSTS: Record<string, { input: number; output: number }> = {
   'claude-sonnet-4-6': { input: 3.0, output: 15.0 },
   'claude-opus-4-6': { input: 15.0, output: 75.0 },
@@ -13,6 +17,8 @@ export interface TurnRecord {
   agent: 'local' | 'claude'
   input: number
   output: number
+  cacheRead?: number
+  cacheCreation?: number
   model: string
   timestamp?: number
 }
@@ -77,12 +83,20 @@ export class TokenTracker {
     const agentRecords = this.records.filter(r => r.agent === agent)
     const inputTokens = agentRecords.reduce((sum, r) => sum + r.input, 0)
     const outputTokens = agentRecords.reduce((sum, r) => sum + r.output, 0)
-    const estimatedCostUsd = agentRecords.reduce((sum, r) => {
-      const costs = MODEL_COSTS[r.model]
-      if (!costs) return sum
-      return sum + (r.input / 1_000_000) * costs.input + (r.output / 1_000_000) * costs.output
-    }, 0)
+    const estimatedCostUsd = agentRecords.reduce((sum, record) => sum + this.costFor(record), 0)
     return { inputTokens, outputTokens, turns: agentRecords.length, estimatedCostUsd }
+  }
+
+  private costFor(turn: TurnRecord): number {
+    const costs = MODEL_COSTS[turn.model]
+    if (!costs) return 0
+    const cacheRead = turn.cacheRead ?? 0
+    const cacheCreation = turn.cacheCreation ?? 0
+    const uncachedInput = Math.max(0, turn.input - cacheRead - cacheCreation)
+    return (uncachedInput / 1_000_000) * costs.input
+      + (cacheCreation / 1_000_000) * costs.input * CACHE_WRITE_MULTIPLIER
+      + (cacheRead / 1_000_000) * costs.input * CACHE_READ_MULTIPLIER
+      + (turn.output / 1_000_000) * costs.output
   }
 
   private appendToLog(turn: TurnRecord): void {

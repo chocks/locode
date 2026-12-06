@@ -74,7 +74,7 @@ export interface AgentRunResult {
   diffs: string[]
   validationPassed: boolean | null
   iterations: number
-  tokensUsed: { input: number; output: number }
+  tokensUsed: { input: number; output: number; cacheRead?: number; cacheCreation?: number }
   agent: 'local' | 'claude'
   plan?: EditPlan | null
   analyzeToolCalls?: ToolCallRecord[]

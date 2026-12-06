@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest'
-import { formatPrompt, formatContinuation, formatSeparator } from './display'
+import { describe, it, expect, vi } from 'vitest'
+import { formatPrompt, formatContinuation, formatSeparator, formatClaudeEvent, printResult } from './display'
 
 describe('formatPrompt', () => {
   it('returns green prompt for hybrid mode', () => {
@@ -44,5 +44,29 @@ describe('formatSeparator', () => {
   it('defaults to 80 columns when no width given', () => {
     const result = formatSeparator()
     expect(result).toContain('─'.repeat(80))
+  })
+})
+
+describe('formatClaudeEvent', () => {
+  it('writes a text delta unchanged', () => {
+    expect(formatClaudeEvent({ type: 'text', text: 'hello' })).toBe('hello')
+  })
+
+  it('writes a tool use on its own line', () => {
+    const line = formatClaudeEvent({ type: 'tool_use', name: 'read_file' })
+    expect(line).toContain('read_file')
+    expect(line.startsWith('\n')).toBe(true)
+    expect(line.endsWith('\n')).toBe(true)
+  })
+})
+
+describe('printResult', () => {
+  it('skips the body when the answer was already streamed', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    printResult('full answer', 'claude', 'rule', 'because', 'claude-sonnet-4-6', true)
+    const printed = log.mock.calls.map(call => call.join(' ')).join('\n')
+    expect(printed).toContain('claude-sonnet-4-6')
+    expect(printed).not.toContain('full answer')
+    log.mockRestore()
   })
 })
