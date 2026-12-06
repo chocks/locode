@@ -22,7 +22,7 @@ import { PersistentContextCache } from '../runtime/persistent-context-cache'
 import type { ContextRetriever } from '../context/context-retriever'
 
 interface LLMAgent {
-  run(prompt: string, previousSummary?: string, repoContext?: string): Promise<AgentResult>
+  run(prompt: string, previousSummary?: string, repoContext?: string, options?: { tools?: boolean }): Promise<AgentResult>
 }
 
 const MAX_ANALYZE_FILES = 5
@@ -93,12 +93,14 @@ export class CodingAgent extends EventEmitter {
   async run(prompt: string, options?: CodingAgentRunOptions): Promise<AgentRunResult> {
     let totalInput = 0
     let totalOutput = 0
+    let totalCacheRead = 0
+    let totalCacheCreation = 0
     let agentUsed: 'local' | 'claude' = 'local'
     const initialOriginals = new Map<string, string | null>()
     let allEdits: EditOperation[] = []
     let allDiffs: string[] = []
     let currentPlan: EditPlan | null = null
-    const promptBudget = this.createPromptBudget()
+    const promptBudget = this.createPromptBudget(options)
 
     try {
       // === ANALYZE ===
@@ -106,6 +108,8 @@ export class CodingAgent extends EventEmitter {
       const context = await this.analyze(prompt, promptBudget)
       totalInput += context.tokensUsed.input
       totalOutput += context.tokensUsed.output
+      totalCacheRead += context.tokensUsed.cacheRead ?? 0
+      totalCacheCreation += context.tokensUsed.cacheCreation ?? 0
       const analyzeToolCalls = context.toolCalls
 
       // === Determine agent for PLAN+EXECUTE ===
@@ -139,7 +143,7 @@ export class CodingAgent extends EventEmitter {
         if (!this.config.auto_confirm && this.confirmPlan) {
           const confirmed = await this.confirmPlan(currentPlan)
           if (!confirmed) {
-            const result = this.buildResult(false, [], [], null, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot())
+            const result = this.buildResult(false, [], [], null, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot(), totalCacheRead, totalCacheCreation)
             this.emit('stream', { type: 'done', result } as StreamEvent)
             return result
           }
@@ -150,6 +154,8 @@ export class CodingAgent extends EventEmitter {
         const edits = await this.executeSteps(currentPlan, planAgent, context.gathered, promptBudget)
         totalInput += edits.tokensUsed.input
         totalOutput += edits.tokensUsed.output
+        totalCacheRead += edits.tokensUsed.cacheRead ?? 0
+        totalCacheCreation += edits.tokensUsed.cacheCreation ?? 0
 
         const previews = await this.codeEditor.preview(edits.operations)
         const applyResult = await this.codeEditor.applyEdits(edits.operations)
@@ -173,7 +179,7 @@ export class CodingAgent extends EventEmitter {
 
           if (iteration === this.config.max_iterations) {
             await this.rollbackAll(initialOriginals)
-            return this.buildResult(false, [], [], null, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot())
+            return this.buildResult(false, [], [], null, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot(), totalCacheRead, totalCacheCreation)
           }
           continue
         }
@@ -194,7 +200,7 @@ export class CodingAgent extends EventEmitter {
             this.memory.record({ type: 'error', detail: validation.output })
             if (iteration === this.config.max_iterations) {
               await this.rollbackAll(initialOriginals)
-              return this.buildResult(false, allEdits, allDiffs, false, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot())
+              return this.buildResult(false, allEdits, allDiffs, false, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot(), totalCacheRead, totalCacheCreation)
             }
             continue
           }
@@ -202,13 +208,13 @@ export class CodingAgent extends EventEmitter {
 
         // === PRESENT ===
         this.emitPhase('present', 'Done')
-        const result = this.buildResult(true, allEdits, allDiffs, true, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot())
+        const result = this.buildResult(true, allEdits, allDiffs, true, iteration, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot(), totalCacheRead, totalCacheCreation)
         this.emit('stream', { type: 'done', result } as StreamEvent)
         return result
       }
 
       // Fell through all iterations
-      const result = this.buildResult(allEdits.length > 0, allEdits, allDiffs, null, this.config.max_iterations, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot())
+      const result = this.buildResult(allEdits.length > 0, allEdits, allDiffs, null, this.config.max_iterations, totalInput, totalOutput, agentUsed, currentPlan, analyzeToolCalls, promptBudget.snapshot(), totalCacheRead, totalCacheCreation)
       this.emit('stream', { type: 'done', result } as StreamEvent)
       return result
     } catch (err) {
@@ -220,7 +226,7 @@ export class CodingAgent extends EventEmitter {
 
   private async analyze(prompt: string, promptBudget: PromptBudgetTracker): Promise<{
     gathered: GatheredContext
-    tokensUsed: { input: number; output: number }
+    tokensUsed: { input: number; output: number; cacheRead?: number; cacheCreation?: number }
     toolCalls: ToolCallRecord[]
   }> {
     const cacheKey = this.getContextCacheKey(prompt)
@@ -355,7 +361,12 @@ export class CodingAgent extends EventEmitter {
 
     return {
       gathered,
-      tokensUsed: { input: result.inputTokens, output: result.outputTokens },
+      tokensUsed: {
+        input: result.inputTokens,
+        output: result.outputTokens,
+        cacheRead: result.cacheReadTokens,
+        cacheCreation: result.cacheCreationTokens,
+      },
       toolCalls: result.toolCalls ?? [],
     }
   }
@@ -393,12 +404,14 @@ export class CodingAgent extends EventEmitter {
     promptBudget: PromptBudgetTracker,
   ): Promise<{
     operations: EditOperation[]
-    tokensUsed: { input: number; output: number }
+    tokensUsed: { input: number; output: number; cacheRead?: number; cacheCreation?: number }
   }> {
     const llm = agent === 'claude' && this.claudeAgent ? this.claudeAgent : this.localAgent
     const operations: EditOperation[] = []
     let totalInput = 0
     let totalOutput = 0
+    let totalCacheRead = 0
+    let totalCacheCreation = 0
 
     for (const step of plan.steps) {
       // Include file content so the LLM can generate accurate search strings
@@ -432,9 +445,11 @@ IMPORTANT rules for each operation type:
 Respond with ONLY a JSON object:
 { "file": "...", "operation": "...", "search": "...", "content": "...", "patch": { "unifiedDiff": "--- a/file\\n+++ b/file\\n@@ ..." } }`
 
-      const result = await llm.run(stepPrompt)
+      const result = await llm.run(stepPrompt, undefined, undefined, { tools: false })
       totalInput += result.inputTokens
       totalOutput += result.outputTokens
+      totalCacheRead += result.cacheReadTokens ?? 0
+      totalCacheCreation += result.cacheCreationTokens ?? 0
 
       try {
         const op = this.parseEditOperation(result.content, step.file)
@@ -465,7 +480,10 @@ Respond with ONLY a JSON object:
       }
     }
 
-    return { operations, tokensUsed: { input: totalInput, output: totalOutput } }
+    return {
+      operations,
+      tokensUsed: { input: totalInput, output: totalOutput, cacheRead: totalCacheRead, cacheCreation: totalCacheCreation },
+    }
   }
 
   private parseEditOperation(response: string, fallbackFile: string): EditOperation {
@@ -564,8 +582,16 @@ Respond with ONLY a JSON object:
     return prompt.trim()
   }
 
-  private createPromptBudget(): PromptBudgetTracker {
-    return new PromptBudgetTracker(this.performance?.max_prompt_chars ?? MAX_FILE_TOKENS * 4)
+  private createPromptBudget(options?: CodingAgentRunOptions): PromptBudgetTracker {
+    return new PromptBudgetTracker(this.promptCharCap(options))
+  }
+
+  private promptCharCap(options?: CodingAgentRunOptions): number {
+    const localCap = this.performance?.max_prompt_chars ?? MAX_FILE_TOKENS * 4
+    if (this.claudeAgent && options?.preferredAgent !== 'local') {
+      return this.performance?.max_prompt_chars_claude ?? 100_000
+    }
+    return localCap
   }
 
   private buildResult(
@@ -580,6 +606,8 @@ Respond with ONLY a JSON object:
     plan?: EditPlan | null,
     analyzeToolCalls?: ToolCallRecord[],
     promptBudget?: PromptBudgetSnapshot,
+    cacheRead = 0,
+    cacheCreation = 0,
   ): AgentRunResult {
     return {
       success,
@@ -587,7 +615,7 @@ Respond with ONLY a JSON object:
       diffs,
       validationPassed,
       iterations,
-      tokensUsed: { input: inputTokens, output: outputTokens },
+      tokensUsed: { input: inputTokens, output: outputTokens, cacheRead, cacheCreation },
       agent,
       plan,
       analyzeToolCalls,

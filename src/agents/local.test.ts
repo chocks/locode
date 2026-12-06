@@ -213,6 +213,48 @@ describe('LocalAgent', () => {
     expect(assistantMsg.tool_calls).toEqual(toolCalls)
   })
 
+  it('binds each tool result to the tool that produced it', async () => {
+    mockChat
+      .mockResolvedValueOnce({
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ function: { name: 'run_command', arguments: { command: 'ls' } } }],
+        },
+        prompt_eval_count: 30,
+        eval_count: 5,
+      } as unknown as Awaited<ReturnType<typeof Ollama.chat>>)
+      .mockResolvedValueOnce({
+        message: { role: 'assistant', content: 'Done.', tool_calls: [] },
+        prompt_eval_count: 40,
+        eval_count: 8,
+      } as unknown as Awaited<ReturnType<typeof Ollama.chat>>)
+
+    const agent = new LocalAgent(config, makeMockExecutor())
+    await agent.run('list files')
+
+    const secondCall = mockChat.mock.calls[1][0]
+    const toolMsg = secondCall.messages.find((message: { role: string }) => message.role === 'tool') as { tool_name?: string; content: string }
+    expect(toolMsg.tool_name).toBe('run_command')
+    expect(toolMsg.content).toBe('mock output')
+  })
+
+  it('logs separate thinking text when verbose and keeps it out of the answer', async () => {
+    mockChat.mockResolvedValueOnce({
+      message: { content: 'The answer', thinking: 'secret reasoning', tool_calls: [] },
+      prompt_eval_count: 10,
+      eval_count: 4,
+    } as unknown as Awaited<ReturnType<typeof Ollama.chat>>)
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    const agent = new LocalAgent(config, makeMockExecutor(), { verbose: true })
+    const result = await agent.run('hello')
+    expect(result.content).toBe('The answer')
+    expect(result.content).not.toContain('secret reasoning')
+    const logged = stderr.mock.calls.map(call => String(call[0])).join('')
+    expect(logged).toContain('secret reasoning')
+    stderr.mockRestore()
+  })
+
   it('parses text-based <tool_call> when model emits them in content', async () => {
 
     // Model emits tool call as text instead of structured tool_calls
@@ -456,6 +498,21 @@ describe('LocalAgent', () => {
     expect(chatCall.think).toBe(false)
   })
 
+  it('passes a thinking effort level through to Ollama', async () => {
+    const configWithThinking = {
+      local_llm: {
+        provider: 'ollama' as const,
+        model: 'gemma4:e4b',
+        base_url: 'http://localhost:11434',
+        thinking: 'high' as const,
+      },
+    }
+    const agent = new LocalAgent(configWithThinking, makeMockExecutor())
+    await agent.run('hello')
+
+    expect(mockChat.mock.calls[0][0].think).toBe('high')
+  })
+
   it('defaults think to false when thinking is not configured', async () => {
     const agent = new LocalAgent(config, makeMockExecutor())
     await agent.run('hello')
@@ -481,6 +538,28 @@ describe('LocalAgent', () => {
 
     const agent = new LocalAgent(config, makeMockExecutor())
     await expect(agent.run('hello')).rejects.toThrow('model not found')
+  })
+
+  it('returns the answer without calling tools when tools are disabled', async () => {
+    mockChat.mockResolvedValueOnce({
+      message: {
+        content: '<think>planning</think>{"description":"Add logging"}',
+        tool_calls: [{ function: { name: 'read_file', arguments: { path: 'a.ts' } } }],
+      },
+      prompt_eval_count: 10,
+      eval_count: 5,
+    } as unknown as Awaited<ReturnType<typeof Ollama.chat>>)
+
+    const executor = makeMockExecutor()
+    const agent = new LocalAgent(config, executor)
+    const result = await agent.run('plan this', undefined, '--- CLAUDE.md ---\n# My Project', { tools: false })
+
+    expect(result.content).toContain('Add logging')
+    expect(result.content).not.toContain('<think>')
+    expect(executor.execute).not.toHaveBeenCalled()
+    const chatCall = mockChat.mock.calls[0][0]
+    expect(chatCall.tools).toBeUndefined()
+    expect(chatCall.messages[0].content).toContain('# My Project')
   })
 
   it('includes repo context in system prompt when provided', async () => {

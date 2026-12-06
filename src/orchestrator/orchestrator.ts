@@ -1,5 +1,5 @@
 import { Router, AgentType, RouteDecision } from './router'
-import { LocalAgent, AgentResult } from '../agents/local'
+import { LocalAgent, AgentResult, type AgentRunOptions } from '../agents/local'
 import { ClaudeAgent, ClaudeAgentResult } from '../agents/claude'
 import { TokenTracker } from '../tracker/tracker'
 import { DEFAULT_RUNTIME_CONFIG, type Config } from '../config/schema'
@@ -129,7 +129,7 @@ export class Orchestrator {
   classifyTask(prompt: string): TaskIntent { return this.taskClassifier.classify(prompt) }
   setApprovalHandler(handler: ApprovalHandler | null): void { this.toolExecutor.setApprovalHandler(handler) }
 
-  async process(prompt: string, previousSummary?: string): Promise<OrchestratorResult> {
+  async process(prompt: string, previousSummary?: string, options?: AgentRunOptions): Promise<OrchestratorResult> {
     // Enrich prompt with any referenced file contents before routing/dispatch
     const enrichedPrompt = injectFileContext(prompt, this.config.context.max_file_bytes)
 
@@ -138,23 +138,23 @@ export class Orchestrator {
       if (Date.now() < this.resetsAt) {
         // Still before reset — stay local
         const result = await this.localAgent.run(enrichedPrompt, this.fallbackSummary, this.repoContext)
-        this.tracker.record({ agent: 'local', input: result.inputTokens, output: result.outputTokens, model: this.config.local_llm.model })
+        this.recordUsage('local', result)
         return { ...result, agent: 'local', routeMethod: 'rule', reason: 'Claude token limit reached, using local until reset' }
       }
 
       // Past reset — attempt switch-back to Claude
       try {
-        const claudeResult = await this.claudeAgent.run(enrichedPrompt, this.fallbackSummary, this.repoContext)
+        const claudeResult = await this.claudeAgent.run(enrichedPrompt, this.fallbackSummary, this.repoContext, ...this.claudeRunArgs(options))
         this.localFallback = false
         this.fallbackSummary = ''
-        this.tracker.record({ agent: 'claude', input: claudeResult.inputTokens, output: claudeResult.outputTokens, model: this.config.claude.model })
+        this.recordUsage('claude', claudeResult)
         await this.checkAndTriggerFallback(claudeResult)
         return { ...claudeResult, agent: 'claude', routeMethod: 'rule', reason: 'Claude available again after token reset' }
       } catch (err) {
         if (isRateLimitError(err)) {
           this.resetsAt = Date.now() + 60 * 60 * 1000  // retry in 1 hour
           const result = await this.localAgent.run(enrichedPrompt, this.fallbackSummary, this.repoContext)
-          this.tracker.record({ agent: 'local', input: result.inputTokens, output: result.outputTokens, model: this.config.local_llm.model })
+          this.recordUsage('local', result)
           return { ...result, agent: 'local', routeMethod: 'rule', reason: 'Claude still rate-limited, staying on local' }
         }
         throw err
@@ -168,8 +168,8 @@ export class Orchestrator {
     }
 
     if (this.claudeOnly) {
-      const result = await this.claudeAgent.run(enrichedPrompt, previousSummary, this.repoContext)
-      this.tracker.record({ agent: 'claude', input: result.inputTokens, output: result.outputTokens, model: this.config.claude.model })
+      const result = await this.claudeAgent.run(enrichedPrompt, previousSummary, this.repoContext, ...this.claudeRunArgs(options))
+      this.recordUsage('claude', result)
       await this.checkAndTriggerFallback(result)
       const finalResult = { ...result, agent: 'claude' as const, routeMethod: 'rule' as const, reason: '--claude-only mode' }
       await this.writeArtifact(enrichedPrompt, intent, finalResult)
@@ -178,7 +178,7 @@ export class Orchestrator {
 
     if (this.localOnly) {
       const result = await this.localAgent.run(enrichedPrompt, previousSummary, this.repoContext)
-      this.tracker.record({ agent: 'local', input: result.inputTokens, output: result.outputTokens, model: this.config.local_llm.model })
+      this.recordUsage('local', result)
       const finalResult = { ...result, agent: 'local' as const, routeMethod: 'rule' as const, reason: '--local-only mode' }
       await this.writeArtifact(enrichedPrompt, intent, finalResult)
       return finalResult
@@ -190,7 +190,7 @@ export class Orchestrator {
     let result: AgentResult
     if (decision.agent === 'claude') {
       try {
-        const claudeResult = await this.claudeAgent.run(enrichedPrompt, previousSummary, this.repoContext)
+        const claudeResult = await this.claudeAgent.run(enrichedPrompt, previousSummary, this.repoContext, ...this.claudeRunArgs(options))
         await this.checkAndTriggerFallback(claudeResult)
         result = claudeResult
       } catch (err) {
@@ -202,12 +202,7 @@ export class Orchestrator {
       result = await this.localAgent.run(enrichedPrompt, previousSummary, this.repoContext)
     }
 
-    this.tracker.record({
-      agent: decision.agent,
-      input: result.inputTokens,
-      output: result.outputTokens,
-      model: decision.agent === 'local' ? this.config.local_llm.model : this.config.claude.model,
-    })
+    this.recordUsage(decision.agent, result)
 
     const finalResult = { ...result, agent: decision.agent, routeMethod: decision.method, reason }
     await this.writeArtifact(enrichedPrompt, intent, finalResult)
@@ -219,7 +214,7 @@ export class Orchestrator {
     return this.router.classify(enrichedPrompt)
   }
 
-  async execute(prompt: string, agent: AgentType, previousSummary?: string): Promise<OrchestratorResult> {
+  async execute(prompt: string, agent: AgentType, previousSummary?: string, options?: AgentRunOptions): Promise<OrchestratorResult> {
     const enrichedPrompt = injectFileContext(prompt, this.config.context.max_file_bytes)
     const intent = this.classifyTask(prompt)
 
@@ -233,7 +228,7 @@ export class Orchestrator {
 
     if (agent === 'claude') {
       try {
-        const claudeResult = await this.claudeAgent.run(enrichedPrompt, previousSummary, this.repoContext)
+        const claudeResult = await this.claudeAgent.run(enrichedPrompt, previousSummary, this.repoContext, ...this.claudeRunArgs(options))
         await this.checkAndTriggerFallback(claudeResult)
         result = claudeResult
       } catch (err) {
@@ -245,12 +240,7 @@ export class Orchestrator {
       result = await this.localAgent.run(enrichedPrompt, previousSummary, this.repoContext)
     }
 
-    this.tracker.record({
-      agent: actualAgent,
-      input: result.inputTokens,
-      output: result.outputTokens,
-      model: actualAgent === 'local' ? this.config.local_llm.model : this.config.claude.model,
-    })
+    this.recordUsage(actualAgent, result)
 
     const finalResult = { ...result, agent: actualAgent, routeMethod: 'llm' as const, reason }
     await this.writeArtifact(enrichedPrompt, intent, finalResult)
@@ -259,13 +249,13 @@ export class Orchestrator {
 
   async retryWithLocal(prompt: string, previousSummary?: string): Promise<OrchestratorResult> {
     const result = await this.localAgent.run(prompt, previousSummary, this.repoContext)
-    this.tracker.record({ agent: 'local', input: result.inputTokens, output: result.outputTokens, model: this.config.local_llm.model })
+    this.recordUsage('local', result)
     return { ...result, agent: 'local', routeMethod: 'rule', reason: 'user requested local retry' }
   }
 
-  async retryWithClaude(prompt: string, previousSummary?: string): Promise<OrchestratorResult> {
-    const result = await this.claudeAgent.run(prompt, previousSummary, this.repoContext)
-    this.tracker.record({ agent: 'claude', input: result.inputTokens, output: result.outputTokens, model: this.config.claude.model })
+  async retryWithClaude(prompt: string, previousSummary?: string, options?: AgentRunOptions): Promise<OrchestratorResult> {
+    const result = await this.claudeAgent.run(prompt, previousSummary, this.repoContext, ...this.claudeRunArgs(options))
+    this.recordUsage('claude', result)
     await this.checkAndTriggerFallback(result)
     return { ...result, agent: 'claude', routeMethod: 'rule', reason: 'user requested Claude escalation' }
   }
@@ -279,11 +269,11 @@ export class Orchestrator {
       return this.process(prompt)
     }
     const result = await this.codingAgent.run(prompt, { preferredAgent })
-    this.tracker.record({
-      agent: result.agent,
-      input: result.tokensUsed.input,
-      output: result.tokensUsed.output,
-      model: result.agent === 'local' ? this.config.local_llm.model : this.config.claude.model,
+    this.recordUsage(result.agent, {
+      inputTokens: result.tokensUsed.input,
+      outputTokens: result.tokensUsed.output,
+      cacheReadTokens: result.tokensUsed.cacheRead,
+      cacheCreationTokens: result.tokensUsed.cacheCreation,
     })
     const summary = result.success
       ? `Applied ${result.edits.length} edits (${result.iterations} iterations)`
@@ -432,6 +422,21 @@ export class Orchestrator {
     } catch {
       // Artifact writing should never break the user-facing run.
     }
+  }
+
+  private recordUsage(agent: 'local' | 'claude', result: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheCreationTokens?: number }): void {
+    this.tracker.record({
+      agent,
+      input: result.inputTokens,
+      output: result.outputTokens,
+      cacheRead: result.cacheReadTokens,
+      cacheCreation: result.cacheCreationTokens,
+      model: agent === 'local' ? this.config.local_llm.model : this.config.claude.model,
+    })
+  }
+
+  private claudeRunArgs(options?: AgentRunOptions): [AgentRunOptions] | [] {
+    return options?.onEvent ? [{ onEvent: options.onEvent }] : []
   }
 
   private async checkAndTriggerFallback(result: ClaudeAgentResult): Promise<void> {

@@ -2,7 +2,7 @@ import type { AgentResult } from '../agents/local'
 import type { EditPlan, GatheredContext } from './types'
 
 interface LLMAgent {
-  run(prompt: string, previousSummary?: string, repoContext?: string): Promise<AgentResult>
+  run(prompt: string, previousSummary?: string, repoContext?: string, options?: { tools?: boolean }): Promise<AgentResult>
 }
 
 export class Planner {
@@ -18,7 +18,7 @@ export class Planner {
   ): Promise<EditPlan> {
     const systemPrompt = this.buildPlanPrompt(prompt, context)
     const llm = this.selectAgent(agent)
-    const result = await llm.run(systemPrompt)
+    const result = await llm.run(systemPrompt, undefined, undefined, { tools: false })
     return this.parsePlan(result.content)
   }
 
@@ -29,7 +29,7 @@ export class Planner {
   ): Promise<EditPlan> {
     const prompt = this.buildRefinePrompt(plan, errors)
     const llm = this.selectAgent(agent)
-    const result = await llm.run(prompt)
+    const result = await llm.run(prompt, undefined, undefined, { tools: false })
     return this.parsePlan(result.content)
   }
 

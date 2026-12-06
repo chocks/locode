@@ -7,7 +7,7 @@ local_llm:
   #   gemma4:2b          — lightweight option for simpler tasks
   model: llama3.1:8b
   base_url: http://localhost:11434
-  # Set thinking: true for hybrid-thinking variants (e.g. gemma4:27b).
+  # Set thinking: true, or high | medium | low, for hybrid-thinking variants (e.g. gemma4:27b).
   # This enables extended reasoning tokens; output <think> blocks are
   # automatically stripped from responses shown to the user.
   # thinking: true
@@ -23,6 +23,11 @@ local_llm:
 claude:
   model: claude-sonnet-4-6
   token_threshold: 0.99
+  max_tokens: 16384
+  # off | adaptive | enabled. Adaptive and enabled spend extra output tokens.
+  thinking: off
+  thinking_budget: 4096
+  prompt_cache: true
 
 routing:
   rules:
@@ -62,6 +67,7 @@ performance:
   cache_max_entries: 200
   cache_max_bytes: 5242880
   max_prompt_chars: 24000
+  max_prompt_chars_claude: 100000
   lazy_semantic_search: true
 
 index:

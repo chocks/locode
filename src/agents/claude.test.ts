@@ -54,37 +54,80 @@ const makeHeaders = (remaining: string | null, limit: string | null, reset: stri
   },
 })
 
-const mockCreate = vi.fn()
+const mockStream = vi.fn()
 
 vi.mock('@anthropic-ai/sdk', () => ({
   default: class MockAnthropic {
-    messages = { create: mockCreate }
+    messages = { stream: mockStream }
   },
 }))
 
-function makeCreateResponse(text: string, inputTokens: number, outputTokens: number, headers = makeHeaders('50000', '100000', '2026-03-07T00:00:00.000Z')) {
-  return {
-    withResponse: vi.fn().mockResolvedValue({
-      data: {
-        content: [{ type: 'text', text }],
-        usage: { input_tokens: inputTokens, output_tokens: outputTokens },
-        stop_reason: 'end_turn',
-      },
-      response: { headers },
-    }),
+function makeStreamResponse(
+  text: string,
+  inputTokens: number,
+  outputTokens: number,
+  headers = makeHeaders('50000', '100000', '2026-03-07T00:00:00.000Z'),
+  extra?: {
+    content?: Array<Record<string, unknown>>
+    stop_reason?: string
+    cacheRead?: number
+    cacheCreation?: number
+  },
+) {
+  const resolvedHeaders = headers ?? makeHeaders('50000', '100000', '2026-03-07T00:00:00.000Z')
+  const content = extra?.content ?? [{ type: 'text', text }]
+  const data = {
+    content,
+    usage: {
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_input_tokens: extra?.cacheRead ?? null,
+      cache_creation_input_tokens: extra?.cacheCreation ?? null,
+    },
+    stop_reason: extra?.stop_reason ?? 'end_turn',
   }
+  const stream = {
+    on: vi.fn(function (this: { on: unknown }, event: string, listener: (payload: unknown, snapshot?: unknown) => void) {
+      if (event === 'text' && text) listener(text, text)
+      if (event === 'contentBlock') {
+        for (const block of content) listener(block)
+      }
+      return this
+    }),
+    finalMessage: vi.fn().mockResolvedValue(data),
+    withResponse: vi.fn(),
+  }
+  stream.withResponse.mockResolvedValue({
+    data: stream,
+    response: { headers: resolvedHeaders },
+  })
+  return stream
+}
+
+function makeCreateResponse(text: string, inputTokens: number, outputTokens: number, headers = makeHeaders('50000', '100000', '2026-03-07T00:00:00.000Z')) {
+  return makeStreamResponse(text, inputTokens, outputTokens, headers)
 }
 
 function makeToolUseResponse(toolName: string, toolId: string, input: Record<string, string>, inputTokens: number, outputTokens: number, headers = makeHeaders('50000', '100000', '2026-03-07T00:00:00.000Z')) {
+  return makeStreamResponse('', inputTokens, outputTokens, headers, {
+    stop_reason: 'tool_use',
+    content: [{ type: 'tool_use', id: toolId, name: toolName, input }],
+  })
+}
+
+function systemText(system: unknown): string {
+  if (typeof system === 'string') return system
+  if (Array.isArray(system)) {
+    return system.map(block => (block as { text?: string }).text ?? '').join('\n')
+  }
+  return ''
+}
+
+function makeRejectedStream(err: unknown) {
   return {
-    withResponse: vi.fn().mockResolvedValue({
-      data: {
-        content: [{ type: 'tool_use', id: toolId, name: toolName, input }],
-        usage: { input_tokens: inputTokens, output_tokens: outputTokens },
-        stop_reason: 'tool_use',
-      },
-      response: { headers },
-    }),
+    on: vi.fn().mockReturnThis(),
+    finalMessage: vi.fn().mockRejectedValue(err),
+    withResponse: vi.fn().mockRejectedValue(err),
   }
 }
 
@@ -92,8 +135,8 @@ describe('ClaudeAgent', () => {
   const config = { claude: { model: 'test-model', token_threshold: 0.99 } }
 
   beforeEach(() => {
-    mockCreate.mockReset()
-    mockCreate.mockReturnValue(makeCreateResponse('Here is the refactored code.', 1500, 300))
+    mockStream.mockReset()
+    mockStream.mockReturnValue(makeCreateResponse('Here is the refactored code.', 1500, 300))
   })
 
   it('returns content and token counts', async () => {
@@ -114,14 +157,14 @@ describe('ClaudeAgent', () => {
   })
 
   it('returns null rateLimitInfo when headers are absent', async () => {
-    mockCreate.mockReturnValueOnce(makeCreateResponse('response', 100, 50, makeHeaders(null, null, null)))
+    mockStream.mockReturnValueOnce(makeCreateResponse('response', 100, 50, makeHeaders(null, null, null)))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     const result = await agent.run('prompt')
     expect(result.rateLimitInfo).toBeNull()
   })
 
   it('generateHandoffSummary returns a compact summary string', async () => {
-    mockCreate.mockReturnValueOnce(makeCreateResponse('Key work: refactored auth module.', 50, 30))
+    mockStream.mockReturnValueOnce(makeCreateResponse('Key work: refactored auth module.', 50, 30))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     const summary = await agent.generateHandoffSummary('We were working on auth.')
     expect(typeof summary).toBe('string')
@@ -129,7 +172,7 @@ describe('ClaudeAgent', () => {
   })
 
   it('uses next midnight UTC as resetsAt when reset header is absent', async () => {
-    mockCreate.mockReturnValueOnce(makeCreateResponse('response', 100, 50, makeHeaders('1000', '100000', null)))
+    mockStream.mockReturnValueOnce(makeCreateResponse('response', 100, 50, makeHeaders('1000', '100000', null)))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     const result = await agent.run('prompt')
     expect(result.rateLimitInfo).not.toBeNull()
@@ -144,33 +187,148 @@ describe('ClaudeAgent', () => {
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await agent.run('hello', undefined, '--- CLAUDE.md ---\n# My Project')
 
-    const createCall = mockCreate.mock.calls[0][0]
-    expect(createCall.system).toContain('# My Project')
+    const createCall = mockStream.mock.calls[0][0]
+    expect(systemText(createCall.system)).toContain('# My Project')
   })
 
   it('includes base system prompt when no repo context provided', async () => {
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await agent.run('hello')
 
-    const createCall = mockCreate.mock.calls[0][0]
-    expect(createCall.system).toBeDefined()
-    expect(createCall.system).toContain('tool')
+    const createCall = mockStream.mock.calls[0][0]
+    expect(systemText(createCall.system)).toContain('tool')
   })
 
   it('includes base system prompt alongside repo context', async () => {
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await agent.run('hello', undefined, '--- CLAUDE.md ---\n# My Project')
 
-    const createCall = mockCreate.mock.calls[0][0]
-    expect(createCall.system).toContain('# My Project')
-    expect(createCall.system).toContain('tool')
+    const createCall = mockStream.mock.calls[0][0]
+    expect(systemText(createCall.system)).toContain('# My Project')
+    expect(systemText(createCall.system)).toContain('tool')
+  })
+
+  it('omits tools and the tool-use instructions when tools are disabled', async () => {
+    const agent = new ClaudeAgent(config, makeMockExecutor())
+    await agent.run('return JSON only', undefined, '--- CLAUDE.md ---\n# My Project', { tools: false })
+
+    const createCall = mockStream.mock.calls[0][0]
+    expect(createCall.tools).toBeUndefined()
+    const system = typeof createCall.system === 'string' ? createCall.system : JSON.stringify(createCall.system)
+    expect(system).toContain('# My Project')
+    expect(system).not.toContain('MUST call a tool')
+    expect(system).not.toContain('AVAILABLE TOOLS')
+  })
+
+  it('caches the system prompt and the last tool by default', async () => {
+    const agent = new ClaudeAgent(config, makeMockExecutor())
+    await agent.run('hello')
+
+    const call = mockStream.mock.calls[0][0]
+    expect(call.max_tokens).toBe(16384)
+    expect(call.thinking).toBeUndefined()
+    expect(call.system).toEqual([
+      expect.objectContaining({ type: 'text', cache_control: { type: 'ephemeral' } }),
+    ])
+    expect(call.system[0].text).toContain('tool')
+    expect(call.tools.at(-1).cache_control).toEqual({ type: 'ephemeral' })
+    expect(call.tools.slice(0, -1).every((tool: { cache_control?: unknown }) => tool.cache_control === undefined)).toBe(true)
+  })
+
+  it('sends a plain system prompt when prompt caching is off', async () => {
+    const agent = new ClaudeAgent({
+      claude: { model: 'test-model', token_threshold: 0.99, prompt_cache: false, max_tokens: 2048 },
+    }, makeMockExecutor())
+    await agent.run('hello')
+
+    const call = mockStream.mock.calls[0][0]
+    expect(call.max_tokens).toBe(2048)
+    expect(typeof call.system).toBe('string')
+    expect(call.tools.at(-1).cache_control).toBeUndefined()
+  })
+
+  it('sends adaptive thinking when configured', async () => {
+    const agent = new ClaudeAgent({
+      claude: { model: 'test-model', token_threshold: 0.99, thinking: 'adaptive' },
+    }, makeMockExecutor())
+    await agent.run('hello')
+
+    expect(mockStream.mock.calls[0][0].thinking).toEqual({ type: 'adaptive' })
+  })
+
+  it('sends a thinking budget when extended thinking is enabled', async () => {
+    const agent = new ClaudeAgent({
+      claude: { model: 'test-model', token_threshold: 0.99, thinking: 'enabled', thinking_budget: 2048 },
+    }, makeMockExecutor())
+    await agent.run('hello')
+
+    expect(mockStream.mock.calls[0][0].thinking).toEqual({ type: 'enabled', budget_tokens: 2048 })
+  })
+
+  it('skips cache markers on a structured call', async () => {
+    const agent = new ClaudeAgent(config, makeMockExecutor())
+    await agent.run('return JSON only', undefined, undefined, { tools: false })
+
+    const call = mockStream.mock.calls[0][0]
+    expect(call.tools).toBeUndefined()
+    expect(call.system?.cache_control).toBeUndefined()
+    if (Array.isArray(call.system)) {
+      expect(call.system.every((block: { cache_control?: unknown }) => block.cache_control === undefined)).toBe(true)
+    }
+  })
+
+  it('replays thinking blocks on the next tool round', async () => {
+    mockStream
+      .mockReturnValueOnce(makeStreamResponse('', 100, 40, undefined, {
+        stop_reason: 'tool_use',
+        content: [
+          { type: 'thinking', thinking: 'look at the file', signature: 'sig_1' },
+          { type: 'tool_use', id: 'toolu_1', name: 'read_file', input: { path: 'a.ts' } },
+        ],
+      }))
+      .mockReturnValueOnce(makeCreateResponse('done', 80, 20))
+
+    const agent = new ClaudeAgent(config, makeMockExecutor())
+    await agent.run('find it')
+
+    const assistant = mockStream.mock.calls[1][0].messages.find((message: { role: string }) => message.role === 'assistant')
+    expect(assistant.content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'thinking', thinking: 'look at the file', signature: 'sig_1' }),
+    ]))
+  })
+
+  it('counts cache reads and writes in the returned usage', async () => {
+    mockStream.mockReturnValueOnce(makeStreamResponse('ok', 100, 20, undefined, { cacheRead: 400, cacheCreation: 50 }))
+    const agent = new ClaudeAgent(config, makeMockExecutor())
+    const result = await agent.run('hello')
+
+    expect(result.inputTokens).toBe(550)
+    expect(result.outputTokens).toBe(20)
+    expect(result.cacheReadTokens).toBe(400)
+    expect(result.cacheCreationTokens).toBe(50)
+  })
+
+  it('emits text and tool-use events while the response streams', async () => {
+    mockStream
+      .mockReturnValueOnce(makeToolUseResponse('read_file', 'toolu_1', { path: 'a.ts' }, 40, 10))
+      .mockReturnValueOnce(makeCreateResponse('Found it.', 20, 5))
+    const events: Array<{ type: string; text?: string; name?: string }> = []
+    const agent = new ClaudeAgent(config, makeMockExecutor())
+    await agent.run('find it', undefined, undefined, {
+      onEvent: event => events.push(event),
+    })
+
+    expect(events).toEqual(expect.arrayContaining([
+      { type: 'tool_use', name: 'read_file' },
+      { type: 'text', text: 'Found it.' },
+    ]))
   })
 
   it('passes tools to the API call', async () => {
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await agent.run('hello')
 
-    const createCall = mockCreate.mock.calls[0][0]
+    const createCall = mockStream.mock.calls[0][0]
     expect(createCall.tools).toBeDefined()
     expect(createCall.tools.length).toBe(5)
     const toolNames = createCall.tools.map((t: { name: string }) => t.name)
@@ -183,7 +341,7 @@ describe('ClaudeAgent', () => {
 
   it('executes tool calls and loops back to API', async () => {
     // First call: tool_use, second call: final text
-    mockCreate
+    mockStream
       .mockReturnValueOnce(makeToolUseResponse('read_file', 'toolu_1', { path: 'src/foo.ts' }, 500, 50))
       .mockReturnValueOnce(makeCreateResponse('Found the bug in foo.ts', 800, 200))
 
@@ -191,13 +349,13 @@ describe('ClaudeAgent', () => {
     const agent = new ClaudeAgent(config, executor)
     const result = await agent.run('find the bug')
 
-    expect(mockCreate).toHaveBeenCalledTimes(2)
+    expect(mockStream).toHaveBeenCalledTimes(2)
     expect(executor.execute).toHaveBeenCalledWith({ tool: 'read_file', args: { path: 'src/foo.ts' } })
     expect(result.content).toContain('Found the bug')
   })
 
   it('accumulates tokens across tool rounds', async () => {
-    mockCreate
+    mockStream
       .mockReturnValueOnce(makeToolUseResponse('run_command', 'toolu_1', { command: 'ls src' }, 500, 50))
       .mockReturnValueOnce(makeCreateResponse('Here are the files.', 800, 200))
 
@@ -211,20 +369,20 @@ describe('ClaudeAgent', () => {
   it('respects max tool rounds and returns last response', async () => {
     // 15 tool calls then a final text (but max rounds should cap it at 10)
     for (let i = 0; i < 15; i++) {
-      mockCreate.mockReturnValueOnce(makeToolUseResponse('read_file', `toolu_${i}`, { path: 'f.ts' }, 100, 10))
+      mockStream.mockReturnValueOnce(makeToolUseResponse('read_file', `toolu_${i}`, { path: 'f.ts' }, 100, 10))
     }
-    mockCreate.mockReturnValueOnce(makeCreateResponse('gave up', 100, 10))
+    mockStream.mockReturnValueOnce(makeCreateResponse('gave up', 100, 10))
 
     const agent = new ClaudeAgent(config, makeMockExecutor())
     const result = await agent.run('infinite loop')
 
     // Should stop before 15 rounds (max 10) + 1 final call without tools
-    expect(mockCreate.mock.calls.length).toBeLessThanOrEqual(12)
+    expect(mockStream.mock.calls.length).toBeLessThanOrEqual(12)
     expect(result.content).toBeDefined()
   })
 
   it('dispatches git tool calls correctly', async () => {
-    mockCreate
+    mockStream
       .mockReturnValueOnce(makeToolUseResponse('git_query', 'toolu_1', { args: 'log --oneline -5' }, 500, 50))
       .mockReturnValueOnce(makeCreateResponse('Recent commits show...', 800, 200))
 
@@ -236,7 +394,7 @@ describe('ClaudeAgent', () => {
   })
 
   it('dispatches write_file tool calls correctly', async () => {
-    mockCreate
+    mockStream
       .mockReturnValueOnce(makeToolUseResponse('write_file', 'toolu_1', { path: 'src/new.ts', content: 'export {}' }, 500, 50))
       .mockReturnValueOnce(makeCreateResponse('Created the file.', 800, 200))
 
@@ -248,7 +406,7 @@ describe('ClaudeAgent', () => {
   })
 
   it('dispatches edit_file tool calls correctly', async () => {
-    mockCreate
+    mockStream
       .mockReturnValueOnce(makeToolUseResponse('edit_file', 'toolu_1', { path: 'src/foo.ts', old_string: 'return 1', new_string: 'return 2' }, 500, 50))
       .mockReturnValueOnce(makeCreateResponse('Fixed the bug.', 800, 200))
 
@@ -260,7 +418,7 @@ describe('ClaudeAgent', () => {
   })
 
   it('generateHandoffSummary falls back to truncated context on error', async () => {
-    mockCreate.mockReturnValueOnce({ withResponse: vi.fn().mockRejectedValue(new Error('out of tokens')) })
+    mockStream.mockReturnValueOnce(makeRejectedStream(new Error('out of tokens')))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     const summary = await agent.generateHandoffSummary('A'.repeat(1000))
     expect(summary.length).toBeLessThanOrEqual(500)
@@ -268,35 +426,35 @@ describe('ClaudeAgent', () => {
 
   it('wraps AuthenticationError with a helpful message', async () => {
     const err = new MockAPIError(401, 'invalid x-api-key')
-    mockCreate.mockReturnValueOnce({ withResponse: vi.fn().mockRejectedValue(err) })
+    mockStream.mockReturnValueOnce(makeRejectedStream(err))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await expect(agent.run('hello')).rejects.toThrow(/ANTHROPIC_API_KEY/)
   })
 
   it('wraps RateLimitError with a helpful message', async () => {
     const err = new MockAPIError(429, 'rate limit exceeded')
-    mockCreate.mockReturnValueOnce({ withResponse: vi.fn().mockRejectedValue(err) })
+    mockStream.mockReturnValueOnce(makeRejectedStream(err))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await expect(agent.run('hello')).rejects.toThrow(/[Rr]ate.?limit/)
   })
 
   it('wraps server errors with status page link', async () => {
     const err = new MockAPIError(500, 'internal server error')
-    mockCreate.mockReturnValueOnce({ withResponse: vi.fn().mockRejectedValue(err) })
+    mockStream.mockReturnValueOnce(makeRejectedStream(err))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await expect(agent.run('hello')).rejects.toThrow(/status\.anthropic\.com/)
   })
 
   it('wraps connection errors with status page link', async () => {
     const err = new MockConnectionError('Connection error')
-    mockCreate.mockReturnValueOnce({ withResponse: vi.fn().mockRejectedValue(err) })
+    mockStream.mockReturnValueOnce(makeRejectedStream(err))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await expect(agent.run('hello')).rejects.toThrow(/status\.anthropic\.com/)
   })
 
   it('re-throws unknown errors unchanged', async () => {
     const err = new Error('something weird')
-    mockCreate.mockReturnValueOnce({ withResponse: vi.fn().mockRejectedValue(err) })
+    mockStream.mockReturnValueOnce(makeRejectedStream(err))
     const agent = new ClaudeAgent(config, makeMockExecutor())
     await expect(agent.run('hello')).rejects.toThrow('something weird')
   })
